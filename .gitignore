@@ -6,3 +6,9 @@ images/services/_source/
 images/services/_ia/
 images/services/_placeholders_old/
 images/_team-photo-original.webp
+estimate-send/_private/
+estimate-send/data/
+
+# envio reserva do formulario: segredo e registros de lead so no servidor, nunca no git
+api/_privado/
+api/_dados/

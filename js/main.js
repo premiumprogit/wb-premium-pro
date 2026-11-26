@@ -146,6 +146,25 @@ document.addEventListener('DOMContentLoaded', function () {
     return digits.length >= 10 ? phone : '';
   }
 
+  // Enhanced conversions (Google Ads): guarda e-mail/telefone pra thank-you mandar como user_data
+  function toE164US(value) {
+    var d = (value || '').toString().replace(/\D/g, '');
+    if (d.length === 10) return '+1' + d;
+    if (d.length === 11 && d.charAt(0) === '1') return '+' + d;
+    return '';
+  }
+
+  function storeEnhancedConversionData(payload) {
+    try {
+      var ud = {};
+      var email = (payload.email || '').toString().replace(/\s+/g, '').toLowerCase();
+      var phone = toE164US(payload.phone);
+      if (email && email.indexOf('@') > 0) ud.email = email;
+      if (phone) ud.phone_number = phone;
+      if (ud.email || ud.phone_number) sessionStorage.setItem('mg_ec_user_data', JSON.stringify(ud));
+    } catch (e) {}
+  }
+
   function buildLeadPayload(form) {
     const formData = new FormData(form);
     const params = new URLSearchParams(window.location.search);
@@ -158,10 +177,14 @@ document.addEventListener('DOMContentLoaded', function () {
       email: (formData.get('email') || '').toString().trim(),
       phone: normalizePhone(formData.get('phone')),
       address: (formData.get('address') || '').toString().trim(),
-      city: (formData.get('city') || window.MG_LEAD_CITY || '').toString().trim(),
+      city: (formData.get('city') || window.MG_LEAD_CITY || formData.get('zip_town') || '').toString().trim(),
+      zip: (formData.get('zip') || '').toString().replace(/\D/g, '').slice(0, 5),
+      zip_town: (formData.get('zip_town') || '').toString().trim(),
+      service_area: (formData.get('service_area') || '').toString().trim(),
       service: (formData.get('service') || window.MG_LEAD_SERVICE || (isCall ? 'Requested a call back' : '')).toString().trim(),
       budget: (formData.get('budget') || '').toString().trim(),
       timeline: (formData.get('timeline') || '').toString().trim(),
+      homeowner: (formData.get('homeowner') || '').toString().trim(),
       contact_preference: (formData.get('contact_preference') || '').toString().trim(),
       message: (formData.get('message') || '').toString().trim(),
       how_did_you_hear: (formData.get('source') || '').toString().trim(),
@@ -171,7 +194,7 @@ document.addEventListener('DOMContentLoaded', function () {
       FONTE: window.location.href,
       source: (window.MG_LEAD_SOURCE || 'site'),
       source_detail: 'premiumprocontractors.com',
-      tags: [(window.MG_LEAD_SOURCE || 'site'), 'premium pro', platform === 'ORGANIC' ? 'lp organic' : 'lp ' + platform.toLowerCase()].concat(window.MG_LEAD_SERVICE ? [window.MG_LEAD_SERVICE] : []).concat(window.MG_LEAD_CITY ? [window.MG_LEAD_CITY] : []).concat(isCall ? ['call', 'ligacao', 'callback'] : []),
+      tags: [(window.MG_LEAD_SOURCE || 'site'), 'premium pro', platform === 'ORGANIC' ? 'lp organic' : 'lp ' + platform.toLowerCase()].concat(window.MG_LEAD_SERVICE ? [window.MG_LEAD_SERVICE] : []).concat(window.MG_LEAD_CITY ? [window.MG_LEAD_CITY] : []).concat(isCall ? ['call', 'ligacao', 'callback'] : []).concat(formData.get('service_area') === 'out-of-area' ? ['out-of-area'] : []),
       pipeline_stage: 'Novos leads',
       page_name: document.title,
       page_path: window.location.pathname,
@@ -187,23 +210,249 @@ document.addEventListener('DOMContentLoaded', function () {
     };
   }
 
+  /* ── Meta CAPI (26-11-26): o mesmo eventID do navegador vai pro webhook, pra o servidor mandar o Lead com dedup ── */
+  function ppCookie(name) {
+    try {
+      var m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (e) { return ''; }
+  }
+  function addMetaMatchData(payload, eventId) {
+    var fbclid = payload.fbclid || '';
+    payload.event_id = eventId;
+    payload.event_time = Math.floor(Date.now() / 1000);
+    payload.event_source_url = window.location.href;
+    payload.fbc = ppCookie('_fbc') || (fbclid ? ('fb.1.' + Date.now() + '.' + fbclid) : '');
+    payload.fbp = ppCookie('_fbp');
+    payload.client_user_agent = navigator.userAgent || '';
+    return payload;
+  }
+
+  /* ── Envio reserva (MG 26-11-26): n8n falhou, deu erro ou passou de 8 s = o mesmo lead vai pro
+     /api/lead-reserva.php (Hostinger), que tenta o n8n de novo e, se ele seguir fora, cria direto no GHL.
+     n8n respondeu OK = nada muda (sem lead duplicado). ── */
+  var PP_RESERVA_URL = window.PREMIUM_PRO_RESERVA_URL || '/api/lead-reserva.php';
+  var PP_N8N_LIMITE_MS = 8000;
+
+  async function ppSendReserva(payload, motivo) {
+    var d = Object.assign({}, payload, { mg_reserva_motivo: motivo });
+    const r = await fetch(PP_RESERVA_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(d),
+      keepalive: true
+    });
+    if (!r.ok) throw new Error('Reserva HTTP ' + r.status);
+    try { if (window.gtag) window.gtag('event', 'lead_reserva', { lead_source: payload.source || 'site', motivo: motivo }); } catch (e) {}
+  }
+
   async function sendLeadToCrm(payload) {
     if (!CRM_WEBHOOK_URL) {
       throw new Error('CRM webhook not configured');
     }
+    if (!payload.mg_envio_id) payload.mg_envio_id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
-    const response = await fetch(CRM_WEBHOOK_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
+    var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) { try { ctl.abort(); } catch (e) {} } }, PP_N8N_LIMITE_MS);
+    var motivo = '';
+    try {
+      const response = await fetch(CRM_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: ctl ? ctl.signal : undefined
+      });
+      if (response.ok) return;
+      motivo = 'http_' + response.status;
+    } catch (err) {
+      motivo = (err && err.name === 'AbortError') ? 'timeout' : 'rede';
+    } finally {
+      clearTimeout(timer);
+    }
+    await ppSendReserva(payload, motivo);
+  }
 
-    if (!response.ok) {
-      throw new Error('CRM webhook HTTP ' + response.status);
+
+  /* ── Pergunta de faixa de investimento (Bruno 04-11-26): etapa 2 de todo step-form, botões que avançam sozinhos ── */
+  var PP_BUDGETS = ['Under $3,000', '$3,000 to $10,000', '$10,000 to $30,000', '$30,000 to $75,000', '$75,000+', 'Not sure yet'];
+  function ppBudgetStyle() {
+    if (document.getElementById('ppBudgetCss')) return;
+    var st = document.createElement('style'); st.id = 'ppBudgetCss';
+    st.textContent = '.pp-budget{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:6px}' +
+      '.pp-budget label{display:flex;align-items:center;justify-content:center;text-align:center;min-height:52px;padding:10px 12px;border:1.5px solid #d6d3d1;border-radius:10px;background:#fff;font-weight:600;font-size:.95rem;color:#161616;cursor:pointer;transition:border-color .15s,background .15s}' +
+      '.pp-budget label:hover{border-color:#DC2626}' +
+      '.pp-budget input{position:absolute;opacity:0;pointer-events:none;width:1px;height:1px}' +
+      '.pp-budget input:checked + span{color:#DC2626}' +
+      '.pp-budget label.is-on{border-color:#DC2626;background:#fef2f2}' +
+      '.pp-budget__hint{font-size:.85rem;color:#57534e;margin:4px 0 0}' +
+      '.form-progress__steps{flex-wrap:nowrap}.form-progress__steps span{font-size:.72rem;white-space:nowrap}' +
+      '.hero__grid>*{min-width:0}' +
+      '@media(max-width:600px){.form-progress__steps span{display:flex;justify-content:center}.form-progress__steps span:not(.active){color:transparent}}' +
+      '@media(max-width:380px){.pp-budget{grid-template-columns:1fr}}';
+    document.head.appendChild(st);
+  }
+  function addBudgetStep(form) {
+    if (form.querySelector('[name="budget"]')) return;
+    var steps = form.querySelectorAll('.form-step');
+    if (!steps.length) return;
+    ppBudgetStyle();
+    var uid = 'b' + Math.random().toString(36).slice(2, 7);
+    var opts = PP_BUDGETS.map(function (v, i) {
+      return '<label for="' + uid + i + '"><input type="radio" name="budget" id="' + uid + i + '" value="' + v + '"' + (i === 0 ? ' required' : '') + '><span>' + v + '</span></label>';
+    }).join('');
+    var step = document.createElement('div');
+    step.className = 'form-step';
+    step.setAttribute('data-step', 'budget');
+    step.innerHTML = '<div class="form__field"><label class="pp-budget__q">What budget range are you planning for? *</label>' +
+      '<p class="pp-budget__hint">It helps us prepare the right options for your project.</p>' +
+      '<div class="pp-budget" role="radiogroup">' + opts + '</div></div>';
+    steps[0].parentNode.insertBefore(step, steps[0].nextSibling);
+    var labels = form.querySelector('.form-progress__steps');
+    if (labels && labels.children.length) {
+      var sp = document.createElement('span'); sp.textContent = 'Budget';
+      labels.insertBefore(sp, labels.children[1] || null);
+      labels.style.gridTemplateColumns = 'repeat(' + labels.children.length + ', minmax(0, 1fr))';
     }
   }
 
+  /* ── Filtro antes do orçamento (Claudiney 13-11-26): ZIP da obra (área atendida) + prazo ── */
+  var PP_AREA = {
+    'Peabody': ['01960', '01961'], 'Salem': ['01970', '01971'],
+    'Lynn': ['01901', '01902', '01903', '01904', '01905', '01910'], 'Lynnfield': ['01940'],
+    'Danvers': ['01923'], 'Beverly': ['01915', '01965'], 'Marblehead': ['01945'],
+    'Swampscott': ['01907'], 'Saugus': ['01906'], 'Wakefield': ['01880'], 'Reading': ['01867'],
+    'Stoneham': ['02180'], 'Andover': ['01810', '01812', '01899'], 'North Andover': ['01845'],
+    'Topsfield': ['01983'], 'Rowley': ['01969'], 'Essex': ['01929'], 'Gloucester': ['01930', '01931'],
+    'Rockport': ['01966'], 'Manchester-by-the-Sea': ['01944'], 'Newburyport': ['01950'],
+    'Salisbury': ['01952'], 'Revere': ['02151'], 'Winthrop': ['02152'], 'Belmont': ['02478', '02479'],
+    'Boston': ['02108', '02109', '02110', '02111', '02112', '02113', '02114', '02115', '02116', '02117', '02118',
+      '02119', '02120', '02121', '02122', '02123', '02124', '02125', '02126', '02127', '02128', '02129', '02130',
+      '02131', '02132', '02133', '02134', '02135', '02136', '02163', '02196', '02199', '02201', '02203', '02204',
+      '02205', '02206', '02210', '02211', '02212', '02215', '02217', '02222', '02241', '02283', '02284'],
+    'Woburn': ['01801', '01806', '01807', '01808', '01813', '01815', '01888'], 'Middleton': ['01949'],
+    'Wilmington': ['01887']
+  };
+  var PP_ZIP_TOWN = {};
+  Object.keys(PP_AREA).forEach(function (town) { PP_AREA[town].forEach(function (z) { PP_ZIP_TOWN[z] = town; }); });
+  var PP_TIMELINES = ['Within 4 weeks', '1 to 3 months', '3+ months', 'Just researching'];
+  /* ── Filtro de qualidade (Theo 24-11-26): a pessoa é dona do imóvel? Não bloqueia, só vai pro CRM ── */
+  var PP_OWNERS = ['Yes, I own the home', 'No, I rent', 'Buying the home soon'];
+
+  function ppFilterStyle() {
+    if (document.getElementById('ppFilterCss')) return;
+    var st = document.createElement('style'); st.id = 'ppFilterCss';
+    st.textContent = '.pp-zip input{font-size:1.25rem;letter-spacing:3px;text-align:center;max-width:220px}' +
+      '.pp-zip__msg{display:none;margin:10px 0 0;padding:10px 12px;border-radius:10px;font-size:.9rem;line-height:1.45}' +
+      '.pp-zip__msg.is-in{display:block;background:#f0fdf4;color:#166534;border:1px solid #bbf7d0}' +
+      '.pp-zip__msg.is-out{display:block;background:#fff7ed;color:#7c2d12;border:1px solid #fed7aa}' +
+      '.pp-timeline{grid-template-columns:1fr 1fr}';
+    document.head.appendChild(st);
+  }
+
+  function ppStepBefore(form, step, labelText) {
+    var steps = Array.prototype.slice.call(form.querySelectorAll('.form-step'));
+    var ref = null;
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i].querySelector('[name="name"],[name="phone"],[name="email"]')) { ref = steps[i]; break; }
+    }
+    if (!ref) ref = steps[steps.length - 1];
+    var idx = steps.indexOf(ref);
+    ref.parentNode.insertBefore(step, ref);
+    var labels = form.querySelector('.form-progress__steps');
+    if (labels && labels.children.length) {
+      var sp = document.createElement('span'); sp.textContent = labelText;
+      labels.insertBefore(sp, labels.children[idx] || null);
+      labels.style.gridTemplateColumns = 'repeat(' + labels.children.length + ', minmax(0, 1fr))';
+    }
+  }
+
+  function addZipStep(form) {
+    if (form.querySelector('[name="zip"]')) return;
+    if (!form.querySelector('.form-step')) return;
+    ppFilterStyle();
+    var uid = 'z' + Math.random().toString(36).slice(2, 7);
+    var step = document.createElement('div');
+    step.className = 'form-step';
+    step.setAttribute('data-step', 'zip');
+    step.innerHTML = '<div class="form__field pp-zip"><label for="' + uid + '">What is the ZIP code of the project? *</label>' +
+      '<p class="pp-budget__hint">Our crew works across the North Shore and Greater Boston. This tells us if we can get to you.</p>' +
+      '<input type="text" id="' + uid + '" name="zip" required inputmode="numeric" autocomplete="postal-code" maxlength="5" pattern="[0-9]{5}" placeholder="01960" title="Please enter a 5-digit ZIP code">' +
+      '<input type="hidden" name="service_area" value="">' +
+      '<input type="hidden" name="zip_town" value="">' +
+      '<p class="pp-zip__msg" role="status" aria-live="polite"></p></div>';
+    ppStepBefore(form, step, 'ZIP');
+  }
+
+  function addTimelineStep(form) {
+    if (form.querySelector('[name="timeline"]')) return;
+    if (!form.querySelector('.form-step')) return;
+    ppBudgetStyle(); ppFilterStyle();
+    var uid = 't' + Math.random().toString(36).slice(2, 7);
+    var opts = PP_TIMELINES.map(function (v, i) {
+      return '<label for="' + uid + i + '"><input type="radio" name="timeline" id="' + uid + i + '" value="' + v + '"' + (i === 0 ? ' required' : '') + '><span>' + v + '</span></label>';
+    }).join('');
+    var step = document.createElement('div');
+    step.className = 'form-step';
+    step.setAttribute('data-step', 'timeline');
+    step.innerHTML = '<div class="form__field"><label class="pp-budget__q">When would you like to start? *</label>' +
+      '<p class="pp-budget__hint">No pressure. It helps us plan the visit and the schedule.</p>' +
+      '<div class="pp-budget pp-timeline" role="radiogroup">' + opts + '</div></div>';
+    ppStepBefore(form, step, 'Timing');
+  }
+
+  function addHomeownerStep(form) {
+    if (form.querySelector('[name="homeowner"]')) return;
+    if (!form.querySelector('.form-step')) return;
+    ppBudgetStyle(); ppFilterStyle();
+    var uid = 'pp-owner-' + Math.random().toString(36).slice(2, 7) + '-';
+    var opts = PP_OWNERS.map(function (v, i) {
+      return '<label for="' + uid + i + '"><input type="radio" name="homeowner" id="' + uid + i + '" value="' + v + '"' + (i === 0 ? ' required' : '') + '><span>' + v + '</span></label>';
+    }).join('');
+    var step = document.createElement('div');
+    step.className = 'form-step';
+    step.setAttribute('data-step', 'homeowner');
+    step.innerHTML = '<div class="form__field"><label class="pp-budget__q">Are you the homeowner? *</label>' +
+      '<p class="pp-budget__hint">We ask so the right person is part of the estimate visit.</p>' +
+      '<div class="pp-budget pp-owner" role="radiogroup">' + opts + '</div></div>';
+    ppStepBefore(form, step, 'Owner');
+  }
+
+  function ppCheckZip(form, showOut) {
+    var input = form.querySelector('[name="zip"]');
+    if (!input) return true;
+    var zip = (input.value || '').replace(/\D/g, '').slice(0, 5);
+    if (input.value !== zip) input.value = zip;
+    var msg = form.querySelector('.pp-zip__msg');
+    var areaField = form.querySelector('[name="service_area"]');
+    var townField = form.querySelector('[name="zip_town"]');
+    if (zip.length < 5) {
+      if (msg) { msg.className = 'pp-zip__msg'; msg.textContent = ''; }
+      if (areaField) areaField.value = '';
+      if (townField) townField.value = '';
+      return false;
+    }
+    var town = PP_ZIP_TOWN[zip] || '';
+    if (areaField) areaField.value = town ? 'in-area' : 'out-of-area';
+    if (townField) townField.value = town;
+    if (msg) {
+      if (town) {
+        msg.className = 'pp-zip__msg is-in';
+        msg.textContent = 'Good news, we work in ' + town + '.';
+      } else if (showOut) {
+        msg.className = 'pp-zip__msg is-out';
+        msg.textContent = 'Thanks for checking with us. ZIP ' + zip + ' is outside the area our crew covers today, so we may not be able to take this project. You can still send your request and we will let you know honestly if we can help.';
+      } else {
+        msg.className = 'pp-zip__msg'; msg.textContent = '';
+      }
+    }
+    return !!town;
+  }
+
   function initStepForm(form) {
+    addBudgetStep(form);
+    addZipStep(form);
+    addTimelineStep(form);
+    addHomeownerStep(form);
     const steps = Array.prototype.slice.call(form.querySelectorAll('.form-step'));
     const nav = form.querySelector('.form-nav');
     const prev = form.querySelector('.form-prev');
@@ -212,7 +461,7 @@ document.addEventListener('DOMContentLoaded', function () {
     const labels = Array.prototype.slice.call(form.querySelectorAll('.form-progress__steps span'));
     let current = 0;
 
-    function showStep(index) {
+    function showStep(index, skipFocus) {
       current = Math.max(0, Math.min(index, steps.length - 1));
       steps.forEach(function (step, stepIndex) {
         step.classList.toggle('active', stepIndex === current);
@@ -226,7 +475,8 @@ document.addEventListener('DOMContentLoaded', function () {
         nav.classList.toggle('is-first', current === 0);
         nav.classList.toggle('is-final', current === steps.length - 1);
       }
-      const firstField = steps[current].querySelector('input, select, textarea');
+      // Sem foco automático ao carregar a página: o foco no load disparava form_start no GA4 em toda visita (MG 20-11-26)
+      const firstField = skipFocus ? null : steps[current].querySelector('input, select, textarea');
       if (firstField) firstField.focus({ preventScroll: true });
     }
 
@@ -243,23 +493,78 @@ document.addEventListener('DOMContentLoaded', function () {
       });
     }
 
+    // ZIP fora da área: no 1º "Next" mostra o aviso e segura; no 2º segue (lead marcado out-of-area)
+    var zipWarned = '';
+    function goNext() {
+      if (!currentStepIsValid()) return;
+      var zipInput = steps[current].querySelector('[name="zip"]');
+      if (zipInput) {
+        var inArea = ppCheckZip(form, true);
+        if (!inArea && zipWarned !== zipInput.value) { zipWarned = zipInput.value; return; }
+      }
+      showStep(current + 1);
+    }
+
     if (next) {
-      next.addEventListener('click', function () {
-        if (currentStepIsValid()) showStep(current + 1);
-      });
+      next.addEventListener('click', goNext);
     }
 
     steps.forEach(function (step) {
       step.addEventListener('keydown', function (event) {
         if (event.key === 'Enter' && current < steps.length - 1) {
           event.preventDefault();
-          if (currentStepIsValid()) showStep(current + 1);
+          goNext();
         }
       });
     });
 
-    showStep(0);
+    form.addEventListener('input', function (event) {
+      var t = event.target;
+      if (t && t.name === 'zip') {
+        var inArea = ppCheckZip(form, false);
+        if ((t.value || '').length === 5 && !inArea) { zipWarned = t.value; ppCheckZip(form, true); }
+      }
+    });
+
+    form.addEventListener('change', function (event) {
+      var t = event.target;
+      if (t && (t.name === 'budget' || t.name === 'timeline')) {
+        var group = t.closest('.pp-budget');
+        if (group) Array.prototype.forEach.call(group.querySelectorAll('label'), function (l) { l.classList.toggle('is-on', l.contains(t)); });
+        if (group && current < steps.length - 1) setTimeout(function () { showStep(current + 1); }, 180);
+      }
+    });
+
+    showStep(0, true);
   }
+
+
+  /* ── Destaque de CTAs e do formulário (Bruno 04-11-26) ── */
+  (function ppCtaHighlight() {
+    if (document.getElementById('ppCtaCss')) return;
+    var st = document.createElement('style'); st.id = 'ppCtaCss';
+    st.textContent =
+      '@keyframes ppPulse{0%{box-shadow:0 0 0 0 rgba(220,38,38,.55)}70%{box-shadow:0 0 0 14px rgba(220,38,38,0)}100%{box-shadow:0 0 0 0 rgba(220,38,38,0)}}' +
+      '.btn--primary{font-weight:800!important;letter-spacing:.2px;box-shadow:0 10px 24px -8px rgba(220,38,38,.65)!important;transform:translateZ(0);transition:transform .15s,box-shadow .15s,background .15s!important}' +
+      '.btn--primary:hover{transform:translateY(-2px);box-shadow:0 14px 28px -8px rgba(220,38,38,.8)!important}' +
+      'a.btn--primary[href*="estimate"],a.btn--primary[href*="#estimate"],.hero .btn--primary,.header .btn--primary{animation:ppPulse 2.4s ease-out infinite}' +
+      '.btn--ghost:not(.form-prev),.btn--outline{background:#fff!important;color:#0A0A0A!important;border:2px solid #fff!important;font-weight:800!important}' +
+      '.btn--ghost:not(.form-prev):hover,.btn--outline:hover{background:#F7F5F2!important}' +
+      'section:not(.hero) .btn--outline{border-color:#0A0A0A!important}' +
+      '.lead-card{position:relative;border:2px solid #DC2626!important;box-shadow:0 24px 60px -18px rgba(0,0,0,.55),0 0 0 6px rgba(220,38,38,.12)!important}' +
+      '.lead-card::before{content:"FREE ESTIMATE IN 24H";position:absolute;top:-14px;left:50%;transform:translateX(-50%);background:#DC2626;color:#fff;font-weight:800;font-size:11px;letter-spacing:2px;padding:6px 14px;border-radius:999px;white-space:nowrap;box-shadow:0 6px 14px -6px rgba(220,38,38,.8)}' +
+      '.pp-modal .lead-card::before{top:-12px}' +
+      '.lead-card .form-submit{font-size:1.05rem!important;padding-top:16px!important;padding-bottom:16px!important}' +
+      '@media (prefers-reduced-motion:reduce){.btn--primary{animation:none!important}}';
+    document.head.appendChild(st);
+    var addArrow = function () {
+      Array.prototype.forEach.call(document.querySelectorAll('a.btn--primary'), function (b) {
+        if (b.getAttribute('data-pp-arrow') || /\u2192|\u2794|\u279C/.test(b.textContent) || /^tel:/.test(b.getAttribute('href') || '')) return;
+        b.setAttribute('data-pp-arrow', '1'); b.insertAdjacentHTML('beforeend', ' <span aria-hidden="true">\u2192</span>');
+      });
+    };
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', addArrow); else addArrow();
+  })();
 
   /* ── Lead popup (todos os CTAs abrem o mesmo step-form) ── */
   function leadCardHTML(prefix) {
@@ -398,9 +703,32 @@ document.addEventListener('DOMContentLoaded', function () {
 
   document.querySelectorAll('form[data-step-form]').forEach(initStepForm);
 
+  /* ── Anti-spam (MG 24-11-26): campo-armadilha invisível + envio rápido demais = robô; finge sucesso e não manda pro CRM ── */
+  var PP_PAGE_T0 = Date.now();
+  function ppAddHoneypot(form) {
+    if (form.querySelector('[name="website"]')) return;
+    var hp = document.createElement('div');
+    hp.setAttribute('aria-hidden', 'true');
+    hp.style.cssText = 'position:absolute!important;left:-9999px!important;top:auto!important;width:1px!important;height:1px!important;overflow:hidden!important';
+    hp.innerHTML = '<label>Leave this field empty<input type="text" name="website" tabindex="-1" autocomplete="off" value=""></label>';
+    form.appendChild(hp);
+  }
+  function ppIsBot(form) {
+    var hp = form.querySelector('[name="website"]');
+    if (hp && (hp.value || '').trim() !== '') return true;
+    return (Date.now() - PP_PAGE_T0) < 3000;
+  }
+
   document.querySelectorAll('form[data-feedback]').forEach(function (form) {
+    ppAddHoneypot(form);
     form.addEventListener('submit', async function (e) {
       e.preventDefault();
+      if (ppIsBot(form)) {
+        var _botMsg = getFormMessage(form, '.form__success');
+        form.style.display = 'none';
+        if (_botMsg) _botMsg.style.display = 'block';
+        return;
+      }
       const button = form.querySelector('[type="submit"]');
       const msg = getFormMessage(form, '.form__success');
       const originalText = button ? button.textContent : '';
@@ -411,19 +739,34 @@ document.addEventListener('DOMContentLoaded', function () {
       }
 
       try {
-        var _leadPayload = buildLeadPayload(form);
-        await sendLeadToCrm(_leadPayload);
         var _metaLeadId = window.mgMetaEventId('lead');
+        var _leadPayload = addMetaMatchData(buildLeadPayload(form), _metaLeadId);
+        await sendLeadToCrm(_leadPayload);
         var _metaLeadParams = { lead_type: _leadPayload.lead_type, content_name: _leadPayload.service || '', lead_source: _leadPayload.source || 'site' };
+        // Fora da área atendida: não conta como conversão (sem thank-you/Lead) e mostra resposta honesta
+        var _outOfArea = _leadPayload.service_area === 'out-of-area';
+        if (_outOfArea && msg) {
+          msg.innerHTML = '<p style="font-size:1.1rem;font-weight:700;color:#0A0A0A;margin-bottom:8px;">Thanks, we got your request.</p>' +
+            '<p>Your ZIP code is outside the area our crew covers today. We will review your project and let you know honestly if we can take it on.</p>';
+        }
         // LP de anúncio: redireciona pra página de obrigado (dispara a conversão de página do Google Ads)
-        if (window.MG_THANKYOU_URL && !form.hasAttribute('data-lead-call')) {
+        if (window.MG_THANKYOU_URL && !form.hasAttribute('data-lead-call') && !_outOfArea) {
+          if (/^\/lp\//.test(window.MG_THANKYOU_URL)) storeEnhancedConversionData(_leadPayload);
           var _q = ['eid=' + encodeURIComponent(_metaLeadId)];
           if (_leadPayload.service) _q.push('service=' + encodeURIComponent(_leadPayload.service));
           if (_leadPayload.city) _q.push('city=' + encodeURIComponent(_leadPayload.city));
-          window.location.href = window.MG_THANKYOU_URL + (_q.length ? ('?' + _q.join('&')) : '');
+          var _tyUrl = window.MG_THANKYOU_URL + (_q.length ? ('?' + _q.join('&')) : '');
+          // Pixel já carregado: manda o Lead aqui e marca o eventID, a thank-you não repete. Senão, a thank-you manda.
+          var _fbReady = typeof window.fbq === 'function' && typeof window.fbq.callMethod === 'function';
+          if (_fbReady && window.mgMetaTrack('Lead', _metaLeadParams, _metaLeadId)) {
+            try { sessionStorage.setItem('mg_meta_lead_' + _metaLeadId, '1'); } catch (e) {}
+            setTimeout(function () { window.location.href = _tyUrl; }, 350);
+          } else {
+            window.location.href = _tyUrl;
+          }
           return;
         }
-        window.mgMetaTrack('Lead', _metaLeadParams, _metaLeadId);
+        if (!_outOfArea) window.mgMetaTrack('Lead', _metaLeadParams, _metaLeadId);
         if (msg && form.contains(msg)) {
           Array.prototype.forEach.call(form.children, function (child) {
             if (child !== msg) child.style.display = 'none';
